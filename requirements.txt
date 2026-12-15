@@ -1,0 +1,7 @@
+duckdb>=2.0
+polars>=1.0
+pyarrow>=14
+python-igraph>=0.11
+leidenalg>=0.10
+requests>=2.31
+pytest>=8.0
