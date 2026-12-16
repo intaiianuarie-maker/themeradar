@@ -609,7 +609,7 @@ def run_radar(
         all_clusters.append(clusters)
         all_events.append(events)
         all_scores.append(scores.with_columns(pl.lit(T_str).alias("as_of_date")))
-        all_edges.append(edges)
+        all_edges.append(edges.with_columns(pl.lit(T_str).alias("as_of_date")))
         LOG.info("%s: %d clusters, %d conviction-buy events",
                  T_str, clusters.height, events.height)
 
