@@ -9,6 +9,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import statistics
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -20,11 +21,16 @@ import polars as pl
 
 from clean_pit import load_pit_snapshot
 from config import (BURST_SCORES_PARQUET, COBUY_EDGES_PARQUET, DEFAULT_PARAMS,
-                    DUCKDB_PATH, MONTHLY_CLUSTERS_PARQUET, OUTPUT_DIR,
-                    SCAN_DONE_PATH, TRIGGER_EVENTS_PARQUET, DiscoveryParams,
-                    monthly_eval_dates)
+                    DUCKDB_PATH, EXIT_SIGNALS_PARQUET, MONTHLY_CLUSTERS_PARQUET,
+                    OUTPUT_DIR, SCAN_DONE_PATH, TRIGGER_EVENTS_PARQUET,
+                    DiscoveryParams, monthly_eval_dates)
 
 LOG = logging.getLogger(__name__)
+
+BUY_TYPES = ("fresh_initiation", "major_size_up")
+SELL_TYPES = ("major_trim", "full_exit")
+_EVENT_COLS = ["cik", "cusip", "event_type", "period", "public_date",
+               "weight", "shares", "adj_shares", "prev_shares", "prev_weight"]
 
 
 # ---------------------------------------------------------------------------
@@ -90,6 +96,28 @@ def _empty_clusters() -> pl.DataFrame:
         "n_stocks": pl.Int64, "cusips": pl.List(pl.Utf8), "issuers": pl.List(pl.Utf8),
         "mean_burst_z": pl.Float64, "total_funds": pl.Int64, "density": pl.Float64,
         "strength": pl.Float64,
+    })
+
+
+def _empty_sells() -> pl.DataFrame:
+    return _empty_events()
+
+
+def _empty_exit_base() -> pl.DataFrame:
+    return pl.DataFrame(schema={
+        "cik": pl.Utf8, "cusip": pl.Utf8, "period": pl.Date, "public_date": pl.Date,
+        "prev_shares": pl.Float64, "prev_value": pl.Float64, "total_value_prev": pl.Float64,
+    })
+
+
+def _empty_exit_signals() -> pl.DataFrame:
+    return pl.DataFrame(schema={
+        "as_of_date": pl.Utf8, "cluster_id": pl.Utf8, "first_detected_date": pl.Utf8,
+        "n_funds": pl.Int64, "d_funds": pl.Int64, "new_funds": pl.Int64,
+        "early_exits": pl.Int64, "exit_ratio": pl.Float64,
+        "median_holding_age_months": pl.Float64,
+        "funds_falling": pl.Boolean, "early_selling": pl.Boolean,
+        "aged_crowd": pl.Boolean, "exit_score": pl.Int64,
     })
 
 
@@ -186,7 +214,7 @@ def qualifying_managers(
         )
     )
     if cand.is_empty():
-        return _empty_manager_frame(), {}
+        return _empty_manager_frame(), {}, _empty_exit_base()
 
     manager_names = manager_names or {}
     states = {
@@ -243,7 +271,28 @@ def qualifying_managers(
             "total_value", "total_value_prev",
         )
     )
-    return mf, states
+
+    # full liquidations: held in the prior quarter of an event quarter, absent now
+    held_next = ev_cur.select(
+        pl.col("cik"), pl.col("_qkey").alias("_qk_next"), "cusip"
+    ).unique()
+    full_exit_base = (
+        ev_prev.select("cik", "cusip", "_qkey_prev", "prev_shares", "prev_value")
+        .join(totals_prev, on=["cik", "_qkey_prev"], how="inner")
+        .with_columns((pl.col("_qkey_prev") + 1).alias("_qk_next"))
+        .join(held_next, on=["cik", "_qk_next", "cusip"], how="anti")
+        .join(event_pairs.rename({"_qkey": "_qk_next"}),
+              on=["cik", "_qk_next"], how="semi")
+        .join(
+            per_manager.select("cik", "_qkey", "period", "public_date")
+            .rename({"_qkey": "_qk_next"}),
+            on=["cik", "_qk_next"], how="inner",
+        )
+        .filter(pl.col("prev_value") > 0)
+        .select("cik", "cusip", "period", "public_date",
+                "prev_shares", "prev_value", "total_value_prev")
+    )
+    return mf, states, full_exit_base
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +331,50 @@ def conviction_buy_events(
         "cik", "cusip", "event_type", "period", "public_date",
         "weight", "shares", "adj_shares", "prev_shares", "prev_weight",
     ).sort(["cusip", "cik"]).with_columns(
+        pl.col("cik").replace_strict(
+            {c: s.manager_name for c, s in states.items()}, default=""
+        ).alias("manager_name")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Step 2b - exit events
+# ---------------------------------------------------------------------------
+
+def conviction_sell_events(
+    manager_frame: pl.DataFrame, full_exit_base: pl.DataFrame,
+    states: dict[str, ManagerState], as_of: date, params: DiscoveryParams,
+) -> pl.DataFrame:
+    """Exit events: >=50% trims of >=1% positions and full liquidations (split-adjusted)."""
+    parts = []
+    if not manager_frame.is_empty():
+        mf = manager_frame.with_columns(
+            (pl.col("value_usd") / pl.col("total_value")).alias("weight"),
+            pl.when(pl.col("total_value_prev") > 0)
+            .then(pl.col("prev_value") / pl.col("total_value_prev"))
+            .otherwise(0.0).alias("prev_weight"),
+        )
+        trim = mf.filter(
+            (pl.col("prev_shares") > 0) & (pl.col("adj_shares") > 0)
+            & (pl.col("adj_shares") < (1.0 - params.size_up_min_increase) * pl.col("prev_shares"))
+            & (pl.col("prev_weight") >= params.fresh_initiation_min_weight)
+        ).with_columns(pl.lit("major_trim").alias("event_type"))
+        parts.append(trim.select(_EVENT_COLS))
+    if full_exit_base is not None and not full_exit_base.is_empty():
+        fx = full_exit_base.with_columns(
+            pl.when(pl.col("total_value_prev") > 0)
+            .then(pl.col("prev_value") / pl.col("total_value_prev"))
+            .otherwise(0.0).alias("prev_weight"),
+            pl.lit(0.0).alias("weight"),
+            pl.lit(0.0).alias("shares"),
+            pl.lit(0.0).alias("adj_shares"),
+            pl.lit("full_exit").alias("event_type"),
+        )
+        parts.append(fx.select(_EVENT_COLS))
+    if not parts:
+        return _empty_sells()
+    sells = pl.concat(parts, how="vertical")
+    return sells.sort(["cusip", "cik"]).with_columns(
         pl.col("cik").replace_strict(
             {c: s.manager_name for c, s in states.items()}, default=""
         ).alias("manager_name")
@@ -444,47 +537,109 @@ def jaccard(a: set[str], b: set[str]) -> float:
 
 
 class ClusterTracker:
-    """Matches month-T clusters to prior clusters by CUSIP Jaccard overlap."""
+    """Matches month-T clusters to prior cluster lineages.
+
+    Matches against the union of all members a cluster has ever had (stocks)
+    and all funds that ever held it (managers), so slowly-evolving themes keep
+    one identity instead of fragmenting into new ids as constituents rotate.
+    A manager-only match additionally requires some stock overlap.
+    """
 
     def __init__(self, jaccard_threshold: float = 0.35):
         self.threshold = jaccard_threshold
-        self.active: dict[str, set[str]] = {}
+        self.union_members: dict[str, set[str]] = {}
+        self.union_managers: dict[str, set[str]] = {}
         self.first_dates: dict[str, str] = {}
         self.counter = 0
+        self.prev_funds: dict[str, int] = {}
+        self.fund_first_seen: dict[str, dict[str, date]] = {}
 
-    def assign(self, clusters_df: pl.DataFrame) -> pl.DataFrame:
+    def assign(
+        self, clusters_df: pl.DataFrame,
+        managers_per_cluster: list[set[str]] | None = None,
+    ) -> pl.DataFrame:
         if clusters_df.is_empty():
             return clusters_df
-        new_ids, new_first, new_matched = [], [], []
-        assigned: dict[str, set[str]] = {}
-        for row in clusters_df.iter_rows(named=True):
+        managers_per_cluster = managers_per_cluster or [set()] * clusters_df.height
+        new_ids, new_first = [], []
+        for i, row in enumerate(clusters_df.iter_rows(named=True)):
             members = set(row["cusips"])
+            mgrs = managers_per_cluster[i] or set()
             best_id, best_j = None, 0.0
-            for cid, prev_members in self.active.items():
-                if cid in assigned:
-                    continue
+            for cid, prev_members in self.union_members.items():
                 j = jaccard(members, prev_members)
+                if cid in self.union_managers and mgrs:
+                    j = max(j, jaccard(mgrs, self.union_managers[cid]))
                 if j > best_j:
                     best_id, best_j = cid, j
             if best_id is not None and best_j >= self.threshold:
-                new_ids.append(best_id)
-                new_first.append(self.first_dates[best_id])
-                new_matched.append(best_id)
-                assigned[best_id] = members
+                cid = best_id
+                new_ids.append(cid)
+                new_first.append(self.first_dates[cid])
+                self.union_members[cid] |= members
+                self.union_managers[cid] = self.union_managers.get(cid, set()) | mgrs
             else:
                 self.counter += 1
                 cid = f"CLU-{self.counter:04d}"
                 new_ids.append(cid)
                 new_first.append(row["as_of_date"])
-                new_matched.append("")
-                assigned[cid] = members
+                self.union_members[cid] = members
+                self.union_managers[cid] = mgrs
                 self.first_dates[cid] = row["as_of_date"]
-        self.active = assigned
         return clusters_df.with_columns(
             pl.Series("cluster_id", new_ids),
             pl.Series("first_detected_date", new_first),
-            pl.Series("matched_from", new_matched),
         )
+
+    def exit_rows(
+        self, clusters_df: pl.DataFrame, buys90: pl.DataFrame,
+        sells90: pl.DataFrame, T: date,
+    ) -> pl.DataFrame:
+        """Per-cluster crowding/exit metrics: fund momentum, early selling, cohort age."""
+        rows = []
+        for row in clusters_df.iter_rows(named=True):
+            cid = row["cluster_id"]
+            members = set(row["cusips"])
+            holders = (
+                buys90.filter(pl.col("cusip").is_in(members))
+                .group_by("cik").agg(pl.col("public_date").min().alias("first_buy"))
+                if not buys90.is_empty() else pl.DataFrame(schema={
+                    "cik": pl.Utf8, "first_buy": pl.Date})
+            )
+            n_funds = holders.height
+            seen = self.fund_first_seen.setdefault(cid, {})
+            ages = []
+            new_funds = 0
+            for c in holders["cik"].to_list():
+                if c not in seen:
+                    seen[c] = T
+                    new_funds += 1
+                else:
+                    ages.append((T - seen[c]).days / 30.44)
+            median_age = statistics.median(ages) if ages else 0.0
+            early_exits = (
+                sells90.filter(pl.col("cusip").is_in(members))["cik"].n_unique()
+                if not sells90.is_empty() else 0
+            )
+            exit_ratio = (early_exits / (n_funds + early_exits)
+                          if (n_funds + early_exits) else 0.0)
+            d_funds = n_funds - self.prev_funds[cid] if cid in self.prev_funds else 0
+            funds_falling = d_funds < 0
+            early_selling = early_exits > 0 and exit_ratio >= 0.05
+            aged_crowd = median_age >= 6.0
+            rows.append({
+                "as_of_date": T.isoformat(), "cluster_id": cid,
+                "first_detected_date": row["first_detected_date"],
+                "n_funds": n_funds, "d_funds": d_funds, "new_funds": new_funds,
+                "early_exits": early_exits, "exit_ratio": exit_ratio,
+                "median_holding_age_months": median_age,
+                "funds_falling": funds_falling, "early_selling": early_selling,
+                "aged_crowd": aged_crowd, "exit_score": int(funds_falling) + int(early_selling) + int(aged_crowd),
+            })
+            self.prev_funds[cid] = n_funds
+        if not rows:
+            return _empty_exit_signals()
+        return pl.DataFrame(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -504,16 +659,22 @@ def discover_month(
             snapshot.manager_names["cik"].cast(pl.Utf8).to_list(),
             snapshot.manager_names["manager_name"].to_list(),
         ))
-    manager_frame, states = qualifying_managers(eff_adj, as_of, params, manager_names=names)
+    manager_frame, states, full_exit_base = qualifying_managers(
+        eff_adj, as_of, params, manager_names=names)
     all_events = conviction_buy_events(manager_frame, states, as_of, params)
+    all_sells = conviction_sell_events(manager_frame, full_exit_base, states, as_of, params)
 
     issuer_by_cusip = {}
     if snapshot.issuer_map is not None:
         issuer_by_cusip = dict(zip(snapshot.issuer_map["cusip"].to_list(),
                                    snapshot.issuer_map["nameofissuer"].to_list()))
     window_start = as_of - timedelta(days=params.event_lookback_days)
+    buys90 = all_events.filter(
+        (pl.col("public_date") > window_start) & (pl.col("public_date") <= as_of))
+    sells90 = all_sells.filter(
+        (pl.col("public_date") > window_start) & (pl.col("public_date") <= as_of))
     events_out = (
-        all_events.filter((pl.col("public_date") > window_start) & (pl.col("public_date") <= as_of))
+        pl.concat([buys90, sells90], how="vertical")
         .with_columns(pl.lit(True).alias("is_qualifying_manager"))
         .with_columns(
             pl.col("cusip").replace_strict(issuer_by_cusip, default="").alias("nameofissuer")
@@ -587,7 +748,7 @@ def run_radar(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     tracker = ClusterTracker(params.tracking_jaccard)
-    all_clusters, all_events, all_scores, all_edges = [], [], [], []
+    all_clusters, all_events, all_scores, all_edges, all_exits = [], [], [], [], []
 
     for T_str in monthly_eval_dates(start, end):
         T = date.fromisoformat(T_str)
@@ -605,11 +766,22 @@ def run_radar(
         clusters, events, scores, edges = discover_month(T, snapshot, params)
         del snapshot
         gc.collect()
-        clusters = tracker.assign(clusters)
+        if events.is_empty():
+            ev90 = sells90 = events
+        else:
+            ev90 = events.filter(pl.col("event_type").is_in(BUY_TYPES))
+            sells90 = events.filter(pl.col("event_type").is_in(SELL_TYPES))
+        managers_per_cluster = [
+            set(ev90.filter(pl.col("cusip").is_in(list(row["cusips"])))["cik"])
+            for row in clusters.iter_rows(named=True)
+        ] if not clusters.is_empty() else []
+        clusters = tracker.assign(clusters, managers_per_cluster)
+        exit_df = tracker.exit_rows(clusters, ev90, sells90, T)
         all_clusters.append(clusters)
         all_events.append(events)
         all_scores.append(scores.with_columns(pl.lit(T_str).alias("as_of_date")))
         all_edges.append(edges.with_columns(pl.lit(T_str).alias("as_of_date")))
+        all_exits.append(exit_df)
         LOG.info("%s: %d clusters, %d conviction-buy events",
                  T_str, clusters.height, events.height)
 
@@ -621,11 +793,13 @@ def run_radar(
     events_df = _concat(all_events, _empty_events())
     scores_df = _concat(all_scores, _empty_scores())
     edges_df = _concat(all_edges, _empty_edges())
+    exit_df = _concat(all_exits, _empty_exit_signals())
 
     clusters_df.write_parquet(output_dir / MONTHLY_CLUSTERS_PARQUET.name)
     events_df.write_parquet(output_dir / TRIGGER_EVENTS_PARQUET.name)
     scores_df.write_parquet(output_dir / BURST_SCORES_PARQUET.name)
     edges_df.write_parquet(output_dir / COBUY_EDGES_PARQUET.name)
+    exit_df.write_parquet(output_dir / EXIT_SIGNALS_PARQUET.name)
     (output_dir / SCAN_DONE_PATH.name).write_text(
         f"months evaluated; clusters={clusters_df.height}, events={events_df.height}\n")
     return clusters_df, events_df

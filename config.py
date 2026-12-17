@@ -15,6 +15,7 @@ MONTHLY_CLUSTERS_PARQUET = OUTPUT_DIR / "monthly_clusters.parquet"
 TRIGGER_EVENTS_PARQUET = OUTPUT_DIR / "trigger_events.parquet"
 BURST_SCORES_PARQUET = OUTPUT_DIR / "monthly_burst_scores.parquet"
 COBUY_EDGES_PARQUET = OUTPUT_DIR / "monthly_cobuy_edges.parquet"
+EXIT_SIGNALS_PARQUET = OUTPUT_DIR / "exit_signals.parquet"
 AI_REPORT_PATH = OUTPUT_DIR / "ai_discovery_report.md"
 SCAN_DONE_PATH = OUTPUT_DIR / "scan_done.txt"
 

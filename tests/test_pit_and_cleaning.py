@@ -26,7 +26,8 @@ from clean_pit import (build_clean_tables, detect_split_factors_from_holdings,
                        sanity_check_unit_boundary)
 from config import DiscoveryParams
 from discover_clusters import (ClusterTracker, conviction_buy_events,
-                               discover_month, qualifying_managers)
+                               conviction_sell_events, discover_month,
+                               qualifying_managers)
 
 TEST_PARAMS = DiscoveryParams(
     min_distinct_cusips=2, max_distinct_cusips=100,
@@ -163,9 +164,8 @@ def test_split_neutralization_zero_false_events(tmp_path):
     con = duckdb.connect(str(db), read_only=True)
     snap = load_pit_snapshot(con, "2020-07-31")
     con.close()
-    base_events = conviction_buy_events(
-        *qualifying_managers(snap.adjusted(), date(2020, 7, 30), TEST_PARAMS),
-        date(2020, 7, 30), TEST_PARAMS)
+    _mf, _st, _fx = qualifying_managers(snap.adjusted(), date(2020, 7, 30), TEST_PARAMS)
+    base_events = conviction_buy_events(_mf, _st, date(2020, 7, 30), TEST_PARAMS)
     real = base_events.filter(pl.col("cusip") != "00000SPLT")
     assert real.filter(pl.col("cusip") == "00000SPLT").is_empty()
 
@@ -216,9 +216,11 @@ def test_split_neutralization_zero_false_events(tmp_path):
     assert sf.filter(pl.col("cusip") == "00000SPLT")["factor"].to_list() == [4.0], \
         "4-for-1 split across 80% of holders must be detected"
 
-    ev = conviction_buy_events(
-        *qualifying_managers(snap.adjusted(), date(2020, 7, 30), TEST_PARAMS),
-        date(2020, 7, 30), TEST_PARAMS)
+    _mf2, _st2, _fx2 = qualifying_managers(snap.adjusted(), date(2020, 7, 30), TEST_PARAMS)
+    ev = conviction_buy_events(_mf2, _st2, date(2020, 7, 30), TEST_PARAMS)
+    fx = conviction_sell_events(_mf2, _fx2, _st2, date(2020, 7, 30), TEST_PARAMS)
+    assert fx.filter((pl.col("cusip") == "00000SPLT") & (pl.col("period") == date(2020, 6, 30))).is_empty(), \
+        "split must not fake exit events either"
     split_evs = ev.filter((pl.col("cusip") == "00000SPLT") & (pl.col("period") == date(2020, 6, 30)))
     assert split_evs.is_empty(), \
         f"split must not fake conviction buys, got {split_evs.height}"

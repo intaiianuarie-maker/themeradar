@@ -102,6 +102,7 @@ def audit(output_dir: Path = OUTPUT_DIR, db_path: Path = DUCKDB_PATH,
     as_of_dt = (date.fromisoformat(first_T) - _one_day()).isoformat()
     triggering = events.filter(
         (pl.col("as_of_date") == first_T) & pl.col("cusip").is_in(seed_cusips)
+        & pl.col("event_type").is_in(["fresh_initiation", "major_size_up"])
     )
     filing_dates = sorted(set(str(d) for d in triggering["public_date"].to_list()))
     periods = sorted(set(str(p) for p in triggering["period"].to_list()))
@@ -180,6 +181,28 @@ def audit(output_dir: Path = OUTPUT_DIR, db_path: Path = DUCKDB_PATH,
 
     peak_row = hist.sort("total_funds", descending=True).row(0, named=True)
 
+    # ---- exit-signal dashboard ------------------------------------------------
+    exit_section = ""
+    exit_path = Path(output_dir) / "exit_signals.parquet"
+    if exit_path.exists():
+        ex = pl.read_parquet(exit_path).filter(pl.col("cluster_id") == cid).sort("as_of_date")
+        if not ex.is_empty():
+            exit_lines = []
+            for r in ex.tail(12).iter_rows(named=True):
+                flags = [f for f, on in (("funds_falling", r["funds_falling"]),
+                                         ("early_selling", r["early_selling"]),
+                                         ("aged_crowd", r["aged_crowd"])) if on]
+                exit_lines.append(
+                    f"| {r['as_of_date']} | {r['n_funds']} | {r['d_funds']:+d} | {r['new_funds']} | "
+                    f"{r['early_exits']} | {r['exit_ratio']:.1%} | {r['median_holding_age_months']:.1f} | "
+                    f"{', '.join(flags) or '-'} | {r['exit_score']} |")
+            exit_section = (
+                "\n\n## Exit-signal dashboard for `" + cid + "` (last "
+                + str(min(12, ex.height)) + " months)\n\n"
+                + "| Month (T) | funds | dfunds | new | early exits | exit ratio | median holding age (mo) | flags | exit score |\n"
+                + "|---|---|---|---|---|---|---|---|---|\n"
+                + chr(10).join(exit_lines) + "\n")
+
     report = f"""# AI Trade Discovery Audit (post-hoc)
 
 Blind run: {clusters['as_of_date'].n_unique()} monthly evaluations, {n_all} total clusters detected.
@@ -215,6 +238,7 @@ Blind run: {clusters['as_of_date'].n_unique()} monthly evaluations, {n_all} tota
 | Month (T) | # stocks | unique funds | mean burst z | strength | constituents (new in bold) |
 |---|---|---|---|---|---|
 {chr(10).join(evo_lines)}
+{exit_section}
 
 ## All post-hoc AI-screen-passing clusters
 
